@@ -420,6 +420,128 @@ def view_text(geos):
     return lines
 
 
+def _hull2(pts):
+    """平面点集的凸包（逆时针）。"""
+    pts = sorted(set((round(x, 3), round(y, 3)) for x, y in pts))
+    if len(pts) < 3:
+        return pts
+    cross = lambda o, a, b: (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    lower, upper = [], []
+    for q in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], q) <= 0:
+            lower.pop()
+        lower.append(q)
+    for q in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], q) <= 0:
+            upper.pop()
+        upper.append(q)
+    return lower[:-1] + upper[:-1]
+
+
+def _in_hull2(hull, q):
+    if len(hull) < 3:
+        return False
+    for i in range(len(hull)):
+        a, b = hull[i], hull[(i + 1) % len(hull)]
+        if (b[0] - a[0]) * (q[1] - a[1]) - (b[1] - a[1]) * (q[0] - a[0]) < -1e-6:
+            return False
+    return True
+
+
+def find_base(geos):
+    """找底座：扁平、占地大、位置在下半截的那个零件。找不到返回 None（手持的东西、没有底板的机构不做落地检查）。"""
+    if len(geos) < 2:
+        return None
+    lo = np.min([g.lo for g in geos], axis=0)
+    hi = np.max([g.hi for g in geos], axis=0)
+    total = max((hi[0] - lo[0]) * (hi[1] - lo[1]), 1e-9)
+    foot = lambda g: (g.hi[0] - g.lo[0]) * (g.hi[1] - g.lo[1])
+    cands = [g for g in geos if g.hi[2] - g.lo[2] <= 0.6 * min(g.hi[0] - g.lo[0], g.hi[1] - g.lo[1])
+             and g.hi[2] <= lo[2] + 0.5 * (hi[2] - lo[2]) + 1e-6 and foot(g) >= 0.3 * total]
+    if not cands:
+        return None
+    base = max(cands, key=foot)
+    below = above = 0.0                          # 底座下面还挂着一大截东西的（法兰下面接着管子），它就不是放在桌上的底座
+    for g in geos:
+        if g is not base:
+            f = min(max((base.lo[2] - g.lo[2]) / max(g.hi[2] - g.lo[2], 1e-9), 0.0), 1.0)
+            below += abs(g.volume) * f
+            above += abs(g.volume) * (1 - f)
+    return base if below <= 0.25 * above else None
+
+
+def ground_checks(geos, contact, skip=()):
+    """有底座的装配体：放到桌面上稳不稳（有没有东西伸到底座下面把它顶歪）、有没有零件伸到底座外面。
+    返回 (必须修的问题, 提醒)。"""
+    issues, warns = [], []
+    base = find_base(geos)
+    if base is None:
+        return issues, warns
+    comp, stack = set(), [base.name]              # 只看和底座连成一体的零件；旁边单独摆着的不算这台东西的一部分
+    while stack:
+        k = stack.pop()
+        if k not in comp:
+            comp.add(k)
+            stack.extend(contact.get(k, []))
+    geos = [g for g in geos if g.name in comp]
+    if len(geos) < 2:
+        return issues, warns
+    cn = lambda g: "%s%s" % (g.name, "「%s」" % g.obj.get("cn") if g.obj.get("cn") else " ")
+    zmin = float(min(g.lo[2] for g in geos))
+    land = {}                                   # 放到桌面上时着地的点，按零件分
+    for g in geos:
+        if g.lo[2] <= zmin + 0.3:
+            pts = [(p.x, p.y) for p in g.pts if p.z <= zmin + 0.3]
+            if pts:
+                land[g.name] = pts
+    hull = _hull2([q for v in land.values() for q in v])
+    vol = [max(abs(g.volume), 1e-9) for g in geos]
+    com = sum(((g.lo + g.hi) / 2) * v for g, v in zip(geos, vol)) / sum(vol)
+    stable = _in_hull2(hull, (com[0], com[1]))
+    xs, ys = [q[0] for q in hull] or [0], [q[1] for q in hull] or [0]
+    below = sorted((g for g in geos if g is not base and g.lo[2] < base.lo[2] - 1.0), key=lambda g: g.lo[2])
+    if below and not stable:
+        drop = base.lo[2] - zmin
+        issues.append("放不平：%s是底座（底面 z=%g），但 %s 伸到它下面 %.1f mm（最低 z=%g）。放到桌面上只有 %s 着地"
+                      "（着地范围约 %.0f×%.0f mm），重心 (%g, %g) 不在着地范围里，整台会歪倒。"
+                      "把伸到底座下面的部分缩回去（z ≥ %g），或者给底座加 3~4 个高度超过 %.0f mm 的支脚把它架起来" % (
+                          cn(base), round(base.lo[2], 1), "、".join(g.name for g in below[:4]), drop, round(zmin, 1),
+                          "、".join(sorted(land)[:4]), max(xs) - min(xs), max(ys) - min(ys), round(com[0], 1), round(com[1], 1),
+                          round(base.lo[2], 1), math.ceil(drop)))
+    elif not below and not stable:
+        warns.append("重心偏出底座：整台的重心在 (%g, %g)，底座 %s 的范围是 x %g~%g  y %g~%g，放在桌面上会翻。把底座加大，或者把重的零件往底座中间挪" % (
+            round(com[0], 1), round(com[1], 1), base.name, round(base.lo[0], 1), round(base.hi[0], 1), round(base.lo[1], 1), round(base.hi[1], 1)))
+    # 伸到底座外面。细长的轴、手柄伸出去是正常的；只挂在这种伸出去的轴上的零件（手轮、皮带轮）也不算
+    def out_by(g):
+        return ((0, "-", float(base.lo[0] - g.lo[0])), (0, "+", float(g.hi[0] - base.hi[0])),
+                (1, "-", float(base.lo[1] - g.lo[1])), (1, "+", float(g.hi[1] - base.hi[1])))
+
+    def stick(g, k, sgn):
+        """g 是不是一根朝这个方向伸出底座的细长件。"""
+        size = g.hi - g.lo
+        return size[k] >= 2.5 * max(size[j] for j in range(3) if j != k) and any(
+            kk == k and ss == sgn and amt > 0 for kk, ss, amt in out_by(g))
+
+    by_name = {g.name: g for g in geos}
+    over = []
+    for g in geos:
+        if g is base or g.name in skip:
+            continue
+        size = g.hi - g.lo
+        k, sgn, amount = max(out_by(g), key=lambda t: t[2])
+        if amount <= max(5.0, 0.2 * size[k]) or stick(g, k, sgn):
+            continue
+        tch = [by_name[t] for t in contact.get(g.name, []) if t in by_name]
+        if tch and base not in tch and all(stick(t, k, sgn) for t in tch):
+            continue
+        over.append((amount, g.name, k, sgn))
+    for amount, nm, k, sgn in sorted(over, reverse=True)[:4]:
+        warns.append("伸出底座：%s 在 %s%s 方向伸到 %s 外面 %.0f mm（%s 的范围 x %g~%g  y %g~%g）。把 %s 加大到盖住它，或者把这部分往里挪" % (
+            nm, sgn, "XY"[k], base.name, amount, base.name, round(base.lo[0], 1), round(base.hi[0], 1),
+            round(base.lo[1], 1), round(base.hi[1], 1), base.name))
+    return issues, warns
+
+
 def r3(v, nd=2):
     return [round(float(c), nd) for c in v]
 
@@ -515,6 +637,9 @@ def measure_all(objs, plan=None):
         if len(big) > 1:
             warns.append("装配体分成了 %d 组互不接触的零件：%s" % (
                 len(big), "；".join("[" + ", ".join(c[:6]) + ("…" if len(c) > 6 else "") + "]" for c in big)))
+    gi, gw = ground_checks(geos, contact, allow_fl)
+    issues += gi
+    warns += gw
     for p in parts:
         p["touches"] = sorted(contact[p["name"]])
 
@@ -1367,6 +1492,130 @@ def joint_problems(anims, geos, base, where):
     return out
 
 
+def spin_wobble(geo, P, n):
+    """零件绕过 P、方向 n 的轴转起来，外形变了多少（mm）。接近 0 说明它是绕自己的对称轴转的回转体，转不转看上去一样。
+    返回 (变化量, 零件离轴最远的距离)。"""
+    pts = geo.pts if len(geo.pts) <= 800 else geo.pts[::max(1, len(geo.pts) // 800)]
+    rel = [p - P for p in pts]
+    rmax = max((v - n * v.dot(n)).length for v in rel)
+    worst = 0.0
+    for deg in (37.0, 101.0, 180.0):
+        q = Matrix.Rotation(math.radians(deg), 4, n).to_quaternion()
+        for v in rel:
+            hit = geo.bvh.find_nearest(P + q @ v)
+            if hit[0] is not None and hit[3] > worst:
+                worst = hit[3]
+    return worst, rmax
+
+
+def spin_groups(anims, geos, base, params):
+    """把 spin 动画按「同一根轴线、同一个转速」分组：一组就是一个转子（轴 + 装在轴上的零件）。
+    返回 [{'parts': [零件名], 'P': 轴线上的点, 'n': 方向}]。"""
+    groups = {}
+    for a in anims:
+        nm = a.get("part")
+        if a.get("type") != "spin" or nm not in geos:
+            continue
+        try:
+            sp = _num(a.get("speed", 0), params, 0.0)
+        except _Skip:
+            continue
+        if abs(sp) < 1e-9:
+            continue
+        n = _axis_v(a.get("axis"))
+        P = Vector(a["pivot"]) if a.get("pivot") else base[nm].translation.copy()
+        k = max(range(3), key=lambda i: abs(n[i]))
+        if n[k] < 0:
+            n, sp = -n, -sp
+        foot = P - n * P.dot(n)
+        key = (tuple(round(c, 3) for c in n), tuple(round(c * 2) / 2 for c in foot), round(sp, 4))
+        g = groups.setdefault(key, {"parts": [], "P": P, "n": n})
+        if nm not in g["parts"]:
+            g["parts"].append(nm)
+    return list(groups.values())
+
+
+def rotor_problems(step, anims, geos, base, params, where, has_frame, seen, gap_cache):
+    """转子的两条常识：转轴有没有被托住（支座、轴承、穿进底板）；转起来看不看得出在动。"""
+    out = []
+    groups = spin_groups(anims, geos, base, params)
+    if not groups:
+        return out
+
+    def near(x, y):
+        k = "%s|%s" % tuple(sorted((x, y)))
+        if k not in gap_cache:
+            gap_cache[k] = pair_relation(geos[x], geos[y])[0] if bbox_gap(geos[x], geos[y]) <= 1.0 else 9e9
+        return gap_cache[k] <= 1.0
+
+    # ---- 支撑
+    for g in groups:
+        P, n, parts = g["P"], g["n"], g["parts"]
+        on_axis = [nm for nm in parts if _line_in_bbox(geos[nm], P, n)]
+        key = ("support",) + tuple(sorted(parts))
+        if not has_frame or not on_axis or key in seen:
+            continue
+        seen.add(key)
+        rng = [_proj_range(geos[nm], n) for nm in on_axis]
+        t0, t1 = min(r[0] for r in rng), max(r[1] for r in rng)
+        length = t1 - t0
+        sup = []
+        for X in geos:
+            if X in parts or geos[X].obj.get("qb_kind") in GEAR_KINDS or not _line_in_bbox(geos[X], P, n, 0.0):
+                continue
+            a0, a1 = _proj_range(geos[X], n)
+            if a0 > t1 + 1.0 or a1 < t0 - 1.0 or not any(near(X, nm) for nm in parts):
+                continue
+            sup.append((max(a0, t0), min(a1, t1), X))
+        who = "、".join(parts[:4])
+        if not sup:
+            out.append("%s：%s 在转，但转轴上没有任何不动的零件托着它（没有支座、轴承，也没有穿进底板），它是凭空转的。"
+                       "在 model.py 里给这根轴加两处支撑：做两个支座，用 shaft_through 让轴穿过它们；或者用 bearing + on_axis 配轴承座" % (where, who))
+            continue
+        span = max(b for _, b, _ in sup) - min(a for a, _, _ in sup)
+        if length >= 20.0 and span < 0.15 * length:
+            by = "、".join(dict.fromkeys(x for _, _, x in sup))
+            how = ("只是一头的端面贴着 %s，没有插进孔里或轴承里" % by if span < 0.5 else
+                   "只靠 %s 托着，支撑段一共 %.0f mm，而且都在轴的同一头" % (by, span))
+            out.append("%s：%s 这根转轴长 %.0f mm，%s，转起来会晃、会歪。"
+                       "在轴的另一头或者中间再加一处支撑（支座、轴承座、支架），两处支撑离得越开越稳" % (where, who, length, how))
+
+    # ---- 看不看得出在转
+    vis = {}
+    for g in groups:
+        for nm in g["parts"]:
+            w, rmax = spin_wobble(geos[nm], g["P"], g["n"])
+            vis[nm] = w > max(0.15, 0.02 * rmax)
+    link_parts, link_axes = set(), []           # 连杆机构的曲柄、摇杆一看就知道在动；和它们同轴的光轴不用再有记号
+    for a in anims:
+        if a.get("type") in ("crank_slider", "four_bar"):
+            link_parts.update(nm for k in ("crank", "rod", "slider", "coupler", "rocker") for nm in _names(a.get(k)))
+            ln = _axis_v(a.get("axis"), "y")
+            link_axes += [(Vector(a[k]), ln) for k in (("center",) if a["type"] == "crank_slider" else ("a", "d"))]
+
+    def with_linkage(g):
+        return any(abs(g["n"].dot(ln)) > 0.999 and ((Q - g["P"]) - g["n"] * (Q - g["P"]).dot(g["n"])).length <= 1.0 for Q, ln in link_axes)
+
+    hl_all = _names(step.get("highlight"))
+    hl = [nm for nm in hl_all if nm in vis]
+    seen_step = set()
+    if hl and not any(vis[nm] for nm in hl) and not any(nm in link_parts for nm in hl_all):
+        seen_step.update(hl)
+        better = [nm for nm in vis if vis[nm]]
+        out.append("%s：这一步高亮了 %s 让人看它转，但它是绕自己的对称轴转的回转体，转不转看上去一样。%s"
+                   "回 model.py 给它加一个偏离轴线的特征（用 hole 打偏心孔、用 cut 开键槽，或者加一个偏心的手柄），改完重新 build_model" % (
+                       where, "、".join(hl), "把高亮换成看得出在转的零件（%s）；或者" % "、".join(better[:4]) if better else ""))
+    for g in groups:
+        key = ("still",) + tuple(sorted(g["parts"]))
+        if key in seen or any(vis[nm] for nm in g["parts"]) or set(g["parts"]) <= seen_step or with_linkage(g):
+            continue
+        seen.add(key)
+        out.append("%s：%s 在转，但都是绕自己对称轴转的光滑回转体，动画里看不出它在动。"
+                   "回 model.py 给其中一个加上偏离轴线的特征：用 hole 打一个偏心孔、用 cut 开一条键槽，或者加一个偏心的手柄；改完重新 build_model" % (
+                       where, "、".join(g["parts"][:4])))
+    return out
+
+
 def mode_motion(job, a):
     """把 demo.json 里每一步的动画摆到几个时刻：动起来以后会不会穿模、贴着的零件会不会离开、铰点和转轴上有没有东西；
     并算出运动范围（摆角、行程、每个零件扫过的范围）。"""
@@ -1396,6 +1645,10 @@ def mode_motion(job, a):
                 if pen > TOL and not threaded_fit(static[x], static[y]):
                     rest_pen[k] = True
     problems, warnings, notes, ranges, seen, seen_joint, checked = [], [], [], [], set(), set(), 0
+    movers = {nm for st_ in cfg.get("steps", []) for x in (st_.get("anim") or []) if isinstance(x, dict)
+              for k in ("part", "crank", "rod", "slider", "coupler", "rocker") for nm in _names(x.get(k))}
+    has_frame = any(nm not in movers and static[nm].obj.get("qb_kind") not in GEAR_KINDS for nm in names)   # 有不动的机架才查支撑
+    seen_rotor, gap_cache = set(), {}
     for si, step in enumerate(cfg.get("steps", [])):
         anims = [x for x in step.get("anim", []) if isinstance(x, dict) and x.get("type") != "blink"]
         key = json.dumps(anims, sort_keys=True, ensure_ascii=False)
@@ -1502,6 +1755,8 @@ def mode_motion(job, a):
             if cyc and jk not in seen_joint:
                 seen_joint.add(jk)
                 problems += joint_problems(cyc, static, base, where)
+            if cyc:
+                problems += rotor_problems(step, cyc, static, base, params, where, has_frame, seen_rotor, gap_cache)
             # ---- 碰撞、贴合
             worst, cover, n0 = {}, {}, {}
             for t, par, label in samples:
