@@ -266,28 +266,59 @@ def main():
     r = build(cfg, csrc % (-80, 80, "kn = part(at(sphere(16), 88, 0, 30), 'Knob')\nmo = part(at(box(40, 40, 20), 0, 50, 8), 'Motor')\n"), "cs_over")
     ov = [w for w in r["warnings"] if "伸出底座" in w]
     assert len(ov) == 1 and "Motor" in ov[0] and "+Y" in ov[0], r["warnings"]                    # 伸出去的轴和轴端的手球不算，电机算
+    r = build(cfg, csrc % (-55, 55, "col = part(at(cylinder(30, 25), 0, 0, -25), 'Column')\n"), "cs_col")
+    assert not r["issues"] and any("底座被顶起来了" in w and "Column" in w for w in r["warnings"]), (r["issues"], r["warnings"])   # 正中间一根粗柱：不歪，但底座悬空
     cspin = [{"part": "Shaft", "type": "spin", "axis": "x", "speed": 60}, {"part": "Gear", "type": "spin", "axis": "x", "speed": 60}]
-    assert motion(csrc % (-55, 55, ""), cspin, "cs_spin")["ok"]                                    # 两个支座托着：不报
+    r = motion(csrc % (-55, 55, ""), cspin, "cs_spin")
+    assert r["ok"] and not r["warnings"], r                                                        # 两个支座托着：不报
     vspin = [{"part": "S", "type": "spin", "axis": "z", "speed": 60}, {"part": "G", "type": "spin", "axis": "z", "speed": 60}]
     fsrc2 = ("from qblib import *\nbase = part(at(box(60, 60, 4), 0, 0, -4), 'Base')\n%s"
              "g = part(on_axis(spur_gear(2, 20, 8, bore=8), s, pos=50), 'G')\n")
-    r = motion(fsrc2 % "s = part(at(cylinder(8, 80), 0, 0, 10), 'S')\nallow_float(base)\n", vspin, "cs_nosup")
-    assert not r["ok"] and any("没有任何不动的零件托着" in x for x in r["problems"]), r
-    r = motion(fsrc2 % "s = part(at(cylinder(8, 80), 0, 0, -4), 'S')\nhole(base, 8.2, pos=(0, 0, 0), axis='z')\n", vspin, "cs_short")
-    assert not r["ok"] and any("只靠 Base 托着" in x and "80 mm" in x for x in r["problems"]), r   # 长轴只插在薄板里
+    float_s = "s = part(at(cylinder(8, 80), 0, 0, 10), 'S')\nallow_float(base)\n"
+    r = motion(fsrc2 % float_s, vspin, "cs_nosup")
+    assert not r["ok"] and any("没有任何别的零件托着" in x for x in r["problems"]), r               # 凭空转：必须修
+    r = motion(fsrc2 % float_s, [dict(a_, speed="rpm * 6") for a_ in vspin], "cs_rpm0", params=[{"id": "rpm", "min": 0, "max": 120, "value": 0}])
+    assert not r["ok"] and any("没有任何别的零件托着" in x for x in r["problems"]), r               # 滑条默认是 0 也照查
+    r = motion(fsrc2 % (float_s + "sl = part(at(box(20, 20, 5), 0, 0, 5), 'Slider')\n"),
+               vspin + [{"part": "Slider", "type": "move", "by": [40, 0, 0], "time": 2}], "cs_slider")
+    assert any("相对移动" in w and "Slider" in w for w in r["warnings"]) and not any("托着" in x for x in r["problems"]), r   # 从轴端滑走的滑块不算支座
+    thin = "s = part(at(cylinder(8, 80), 0, 0, -4), 'S')\nhole(base, 8.2, pos=(0, 0, 0), axis='z')\n"
+    r = motion(fsrc2 % thin, vspin, "cs_short")
+    assert r["ok"] and any("只靠 Base 托着" in w and "80 mm" in w and "4 mm" in w for w in r["warnings"]), r   # 长轴只插在薄板里：提醒
     top = "top = part(at(box(60, 60, 4), 0, 0, 70), 'Top')\nhole(top, 8.2, pos=(0, 0, 70), axis='z')\npost = part(at(box(6, 6, 70), 25, 25, 0), 'Post')\n"
-    assert motion(fsrc2 % ("s = part(at(cylinder(8, 80), 0, 0, -4), 'S')\nhole(base, 8.2, pos=(0, 0, 0), axis='z')\n" + top), vspin, "cs_two")["ok"]
+    r = motion(fsrc2 % (thin + top), vspin, "cs_two")
+    assert r["ok"] and not r["warnings"], r
+    msrc = ("from qblib import *\nbase = part(box(120, 80, 8), 'Base')\nseat = part(at(box(50, 40, 10), -45, 0, 8), 'Seat')\n"
+            "motor = part(at(rot(cylinder(40, 50), 0, 90, 0), -70, 0, 38), 'Motor')\n"
+            "sh = part(at(rot(cylinder(8, 40), 0, 90, 0), -20, 0, 38), 'Shaft')\n"
+            "g = part(at(rot(spur_gear(2, 16, 8, bore=8.2), 0, 90, 0), 8, 0, 38), 'Gear')\n")
+    r = motion(msrc, cspin, "cs_motor")
+    assert r["ok"] and not r["warnings"], r                                                        # 电机端面直接伸出的轴：悬臂是正常的
+    hsrc2 = ("from qblib import *\nbase = part(box(160, 80, 8), 'Base')\n"
+             "housing = part(cut(at(box(100, 60, 60), 0, 0, 8), at(box(92, 52, 52), 0, 0, 12)), 'Housing')\n"
+             "hole(housing, 30, pos=(-50, 0, 38), axis='x', depth=4)\n"
+             "sh = part(at(rot(cylinder(8, 116), 0, 90, 0), -70, 0, 38), 'Shaft')\n"
+             "g = part(at(rot(spur_gear(2, 16, 8, bore=8.2), 0, 90, 0), -66, 0, 38), 'Gear')\n")
+    r = motion_step(hsrc2, {"anim": cspin, "ghost": ["Housing"]}, "cs_hollow")
+    assert any("只是端面贴着 Housing" in w for w in r["warnings"]), r                               # 轴伸进空机箱、只有端面顶着内壁
     rsrc = csrc.replace("spur_gear(2, 20, 8, bore=10.2)", "tube(30, 10.2, 20)")
     rspin = [dict(cspin[0]), dict(cspin[1])]
     r = motion(rsrc % (-55, 55, ""), rspin, "cs_still")
-    assert not r["ok"] and any("看不出它在动" in x and "Gear" in x for x in r["problems"]), r      # 光轴带光滑的辊子
-    assert motion(rsrc % (-55, 55, "hole(g, 6, pos=(-10, 0, 40), axis='x')\n"), rspin, "cs_mark")["ok"]   # 打一个偏心孔就看得出了
+    assert r["ok"] and any("看不出它在动" in w and "Gear" in w for w in r["warnings"]), r           # 光轴带光滑的辊子：只提醒
+    r = motion(rsrc % (-55, 55, "hole(g, 6, pos=(-10, 0, 40), axis='x')\n"), rspin, "cs_mark")
+    assert r["ok"] and not r["warnings"], r                                                        # 打一个偏心孔就看得出了
     ksrc = csrc % (-80, 80, "kn = part(at(sphere(16), 88, 0, 30), 'Knob')\n")
     kspin = cspin + [{"part": "Knob", "type": "spin", "axis": "x", "speed": 60, "pivot": [88, 0, 30]}]
     r = motion_step(ksrc, {"anim": kspin, "highlight": ["Knob"]}, "cs_hl")
-    assert not r["ok"] and any("高亮了 Knob" in x and "Gear" in x for x in r["problems"]), r       # 让人盯着一个圆球看它转
+    assert not r["ok"] and any("高亮了 Knob" in x and "demo.json" in x and "Gear" in x for x in r["problems"]), r   # 让人盯着一个圆球看它转
     assert motion_step(ksrc, {"anim": kspin, "highlight": ["Gear", "Knob"]}, "cs_hl2")["ok"]
-    print("常识检查：放不平、伸出底座、转轴没托住、转起来看不出在动，都能查出来；写对了不误报")
+    assert build(cfg, ksrc, "cs_hl3").get("ok")
+    d = os.path.join(tempfile.gettempdir(), "qb_test_cs_hl3")
+    json.dump({"title": "t", "steps": [{"title": "一", "text": "x", "anim": kspin}, {"title": "二", "text": "x", "anim": kspin, "highlight": ["Knob"]}]},
+              open(os.path.join(d, "demo.json"), "w", encoding="utf-8"), ensure_ascii=False)
+    r = blender.run(cfg, "motion", d)
+    assert not r["ok"] and any("第 2 步" in x and "高亮了 Knob" in x for x in r["problems"]), r     # 动画和上一步相同、只有高亮不同的步骤也要查
+    print("常识检查：放不平、底座被顶起来、伸出底座、转轴没托住、高亮了看不出在转的零件，都能查出来；悬臂轴、光滑转子只提醒；写对了不误报")
 
     # 对轴摆放、铰接：位置算对，孔打好，报错说清楚
     near = lambda a, b, tol=0.05: all(abs(x - y) <= tol for x, y in zip(a, b))

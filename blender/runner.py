@@ -461,13 +461,14 @@ def find_base(geos):
     if not cands:
         return None
     base = max(cands, key=foot)
-    below = above = 0.0                          # 底座下面还挂着一大截东西的（法兰下面接着管子），它就不是放在桌上的底座
+    below = above = 0.0                          # 底座下面挂着的东西比上面的还多（法兰下面接着管子），它就不是放在桌上的底座
     for g in geos:
         if g is not base:
             f = min(max((base.lo[2] - g.lo[2]) / max(g.hi[2] - g.lo[2], 1e-9), 0.0), 1.0)
             below += abs(g.volume) * f
             above += abs(g.volume) * (1 - f)
-    return base if below <= 0.25 * above else None
+    deep = base.lo[2] - lo[2]                     # 往下伸得比底座半个宽度还深的（一段管路），也不是
+    return base if below <= 0.5 * above and deep <= 0.5 * min(base.hi[0] - base.lo[0], base.hi[1] - base.lo[1]) else None
 
 
 def ground_checks(geos, contact, skip=()):
@@ -508,6 +509,15 @@ def ground_checks(geos, contact, skip=()):
                           cn(base), round(base.lo[2], 1), "、".join(g.name for g in below[:4]), drop, round(zmin, 1),
                           "、".join(sorted(land)[:4]), max(xs) - min(xs), max(ys) - min(ys), round(com[0], 1), round(com[1], 1),
                           round(base.lo[2], 1), math.ceil(drop)))
+    elif below and stable:
+        area = 0.5 * abs(sum(hull[i][0] * hull[(i + 1) % len(hull)][1] - hull[(i + 1) % len(hull)][0] * hull[i][1] for i in range(len(hull))))
+        foot = float((base.hi[0] - base.lo[0]) * (base.hi[1] - base.lo[1]))
+        if area < 0.25 * foot:
+            drop = base.lo[2] - zmin
+            warns.append("底座被顶起来了：%s 伸到 %s下面 %.1f mm，整台只靠它着地（着地范围约 %.0f×%.0f mm，底座是 %.0f×%.0f mm），"
+                         "底座悬在桌面上方，一碰就倒。想让底座贴着桌面，就把它缩回到 z ≥ %g；想做支脚，就做 3~4 个，分开放到底座的四角" % (
+                             "、".join(g.name for g in below[:4]), cn(base), drop, max(xs) - min(xs), max(ys) - min(ys),
+                             base.hi[0] - base.lo[0], base.hi[1] - base.lo[1], round(base.lo[2], 1)))
     elif not below and not stable:
         warns.append("重心偏出底座：整台的重心在 (%g, %g)，底座 %s 的范围是 x %g~%g  y %g~%g，放在桌面上会翻。把底座加大，或者把重的零件往底座中间挪" % (
             round(com[0], 1), round(com[1], 1), base.name, round(base.lo[0], 1), round(base.hi[0], 1), round(base.lo[1], 1), round(base.hi[1], 1)))
@@ -1492,9 +1502,12 @@ def joint_problems(anims, geos, base, where):
     return out
 
 
-def spin_wobble(geo, P, n):
+def spin_wobble(geo, P, n, cache=None):
     """零件绕过 P、方向 n 的轴转起来，外形变了多少（mm）。接近 0 说明它是绕自己的对称轴转的回转体，转不转看上去一样。
     返回 (变化量, 零件离轴最远的距离)。"""
+    key = (geo.name, tuple(round(c, 1) for c in P - n * P.dot(n)), tuple(round(c, 3) for c in n))
+    if cache is not None and key in cache:
+        return cache[key]
     pts = geo.pts if len(geo.pts) <= 800 else geo.pts[::max(1, len(geo.pts) // 800)]
     rel = [p - P for p in pts]
     rmax = max((v - n * v.dot(n)).length for v in rel)
@@ -1505,11 +1518,14 @@ def spin_wobble(geo, P, n):
             hit = geo.bvh.find_nearest(P + q @ v)
             if hit[0] is not None and hit[3] > worst:
                 worst = hit[3]
+    if cache is not None:
+        cache[key] = (worst, rmax)
     return worst, rmax
 
 
-def spin_groups(anims, geos, base, params):
+def spin_groups(anims, geos, base, params, params_hi=None):
     """把 spin 动画按「同一根轴线、同一个转速」分组：一组就是一个转子（轴 + 装在轴上的零件）。
+    转速写成滑条表达式、滑条默认值又是 0 的，按滑条拉到最大时的转速算。
     返回 [{'parts': [零件名], 'P': 轴线上的点, 'n': 方向}]。"""
     groups = {}
     for a in anims:
@@ -1518,6 +1534,8 @@ def spin_groups(anims, geos, base, params):
             continue
         try:
             sp = _num(a.get("speed", 0), params, 0.0)
+            if abs(sp) < 1e-9 and params_hi:
+                sp = _num(a.get("speed", 0), params_hi, 0.0)
         except _Skip:
             continue
         if abs(sp) < 1e-9:
@@ -1535,56 +1553,91 @@ def spin_groups(anims, geos, base, params):
     return list(groups.values())
 
 
-def rotor_problems(step, anims, geos, base, params, where, has_frame, seen, gap_cache):
-    """转子的两条常识：转轴有没有被托住（支座、轴承、穿进底板）；转起来看不看得出在动。"""
-    out = []
-    groups = spin_groups(anims, geos, base, params)
-    if not groups:
-        return out
+def rotor_support(groups, geos, base, poses, where, seen):
+    """转轴有没有被托住。poses 是这一步动起来以后几个时刻的位置（pose_at 的结果），用来分辨谁真的在托着这根轴。
+    返回 (必须修的问题, 提醒)。"""
+    probs, warns = [], []
+    ident = Matrix.Identity(4)
 
-    def near(x, y):
-        k = "%s|%s" % tuple(sorted((x, y)))
-        if k not in gap_cache:
-            gap_cache[k] = pair_relation(geos[x], geos[y])[0] if bbox_gap(geos[x], geos[y]) <= 1.0 else 9e9
-        return gap_cache[k] <= 1.0
+    def moved(nm, pose):
+        return pose[nm] @ base[nm].inverted() if nm in pose else ident
 
-    # ---- 支撑
+    def holds_axis(X, g):
+        """X 和这根转轴之间有没有相对移动。不动的支座托着固定的轴、行星架托着跟它一起公转的行星轮，都算托着；
+        从轴旁边滑过去的滑块不算。"""
+        r0 = g["parts"][0]
+        for pose in poses:
+            mx, mr = moved(X, pose), moved(r0, pose)
+            for q in (g["P"], g["P"] + g["n"] * 20.0):
+                if ((mx @ q) - (mr @ q)).length > 0.5:
+                    return False
+        return True
+
+    def contact_range(X, parts, n):
+        """转子表面贴着 X 的那一段，沿轴线从哪到哪。用真实接触的点算，不用 X 的包围盒：
+        空心机箱的包围盒会把整根轴都罩进去，可轴也许只有端面顶着它的一面壁。"""
+        ts = []
+        for nm in parts:
+            if bbox_gap(geos[X], geos[nm]) > 1.0:
+                continue
+            ts += [p.dot(n) for p in geos[nm].pts if geos[X].bvh.find_nearest(p, 1.0)[0] is not None]
+        if not ts:
+            return None
+        x0, x1 = _proj_range(geos[X], n)        # 上面按 1 mm 以内算贴着，会多算出 X 外面的一小圈，截回 X 自己的范围
+        a, b = max(min(ts), x0), min(max(ts), x1)
+        return (a, b) if b - a >= 1.5 else ((a + b) / 2, (a + b) / 2)   # 不到 1.5 mm：只是端面碰着
+
     for g in groups:
         P, n, parts = g["P"], g["n"], g["parts"]
         on_axis = [nm for nm in parts if _line_in_bbox(geos[nm], P, n)]
         key = ("support",) + tuple(sorted(parts))
-        if not has_frame or not on_axis or key in seen:
+        if not on_axis or key in seen:
             continue
         seen.add(key)
         rng = [_proj_range(geos[nm], n) for nm in on_axis]
         t0, t1 = min(r[0] for r in rng), max(r[1] for r in rng)
         length = t1 - t0
-        sup = []
+        sup, passing, in_body = [], [], False
         for X in geos:
             if X in parts or geos[X].obj.get("qb_kind") in GEAR_KINDS or not _line_in_bbox(geos[X], P, n, 0.0):
                 continue
-            a0, a1 = _proj_range(geos[X], n)
-            if a0 > t1 + 1.0 or a1 < t0 - 1.0 or not any(near(X, nm) for nm in parts):
+            cr = contact_range(X, parts, n)
+            if cr is None:
                 continue
-            sup.append((max(a0, t0), min(a1, t1), X))
+            if not holds_axis(X, g):
+                passing.append(X)
+                continue
+            sup.append((cr[0], cr[1], X))
+            a0, a1 = _proj_range(geos[X], n)
+            if cr[1] - cr[0] < 0.5 and (a0 >= t1 - 1.0 or a1 <= t0 + 1.0) and a1 - a0 >= 20.0:
+                in_body = True          # 轴从一个厚实的机身（电机、减速箱）端面伸出来：轴承在机身里面，不用再画
         who = "、".join(parts[:4])
+        if not sup and passing:
+            warns.append("%s：%s 在转，碰着它的只有 %s，可它们和这根轴之间在相对移动，托不住它。"
+                         "检查一下动画是不是少写了谁（装在一起的零件要一起动），或者给这根轴加固定的支座" % (where, who, "、".join(passing[:3])))
+            continue
         if not sup:
-            out.append("%s：%s 在转，但转轴上没有任何不动的零件托着它（没有支座、轴承，也没有穿进底板），它是凭空转的。"
-                       "在 model.py 里给这根轴加两处支撑：做两个支座，用 shaft_through 让轴穿过它们；或者用 bearing + on_axis 配轴承座" % (where, who))
+            probs.append("%s：%s 在转，但转轴上没有任何别的零件托着它（没有支座、轴承，也没有穿进底板），它是凭空转的。"
+                         "在 model.py 里给这根轴加两处支撑：做两个支座，用 shaft_through 让轴穿过它们；或者用 bearing + on_axis 配轴承座" % (where, who))
             continue
         span = max(b for _, b, _ in sup) - min(a for a, _, _ in sup)
-        if length >= 20.0 and span < 0.15 * length:
+        if length >= 20.0 and span < 0.15 * length and not in_body:
             by = "、".join(dict.fromkeys(x for _, _, x in sup))
-            how = ("只是一头的端面贴着 %s，没有插进孔里或轴承里" % by if span < 0.5 else
+            how = ("只是端面贴着 %s，没有插进孔里或轴承里" % by if span < 0.5 else
                    "只靠 %s 托着，支撑段一共 %.0f mm，而且都在轴的同一头" % (by, span))
-            out.append("%s：%s 这根转轴长 %.0f mm，%s，转起来会晃、会歪。"
-                       "在轴的另一头或者中间再加一处支撑（支座、轴承座、支架），两处支撑离得越开越稳" % (where, who, length, how))
+            warns.append("%s：%s 这根转轴长 %.0f mm，%s，真做出来容易晃。合适的话在轴的另一头或者中间再加一处支撑（支座、轴承座、支架），"
+                         "两处支撑离得越开越稳；本来就是悬臂的（风扇、砂轮）可以不改" % (where, who, length, how))
+    return probs, warns
 
-    # ---- 看不看得出在转
+
+def rotor_visibility(step, anims, groups, geos, where, seen, cache):
+    """转起来看不看得出在动。返回 (必须修的问题, 提醒)。
+    只有一种情况算必须修：这一步特意高亮了看不出在转的零件，而旁边明明有看得出在转的零件可以高亮（只用改 demo.json）。"""
+    probs, warns = [], []
     vis = {}
     for g in groups:
         for nm in g["parts"]:
-            w, rmax = spin_wobble(geos[nm], g["P"], g["n"])
+            w, rmax = spin_wobble(geos[nm], g["P"], g["n"], cache)
             vis[nm] = w > max(0.15, 0.02 * rmax)
     link_parts, link_axes = set(), []           # 连杆机构的曲柄、摇杆一看就知道在动；和它们同轴的光轴不用再有记号
     for a in anims:
@@ -1598,22 +1651,24 @@ def rotor_problems(step, anims, geos, base, params, where, has_frame, seen, gap_
 
     hl_all = _names(step.get("highlight"))
     hl = [nm for nm in hl_all if nm in vis]
-    seen_step = set()
+    told = set()
     if hl and not any(vis[nm] for nm in hl) and not any(nm in link_parts for nm in hl_all):
-        seen_step.update(hl)
-        better = [nm for nm in vis if vis[nm]]
-        out.append("%s：这一步高亮了 %s 让人看它转，但它是绕自己的对称轴转的回转体，转不转看上去一样。%s"
-                   "回 model.py 给它加一个偏离轴线的特征（用 hole 打偏心孔、用 cut 开键槽，或者加一个偏心的手柄），改完重新 build_model" % (
-                       where, "、".join(hl), "把高亮换成看得出在转的零件（%s）；或者" % "、".join(better[:4]) if better else ""))
+        told.update(hl)
+        better = [nm for nm in vis if vis[nm]] + sorted(link_parts)
+        if better:
+            probs.append("%s：这一步高亮了 %s 让人看它转，但它是绕自己的对称轴转的回转体，转不转看上去一样。"
+                         "在 demo.json 里把这一步的 highlight 换成看得出在动的零件（%s）" % (where, "、".join(hl), "、".join(better[:4])))
+        else:
+            warns.append("%s：这一步高亮了 %s 让人看它转，但它是绕自己的对称轴转的回转体，动画里看不出在动。"
+                         "想让人看出来，可以在轴端加一个偏心的手柄或标记；不改也行" % (where, "、".join(hl)))
     for g in groups:
         key = ("still",) + tuple(sorted(g["parts"]))
-        if key in seen or any(vis[nm] for nm in g["parts"]) or set(g["parts"]) <= seen_step or with_linkage(g):
+        if key in seen or any(vis[nm] for nm in g["parts"]) or set(g["parts"]) <= told or with_linkage(g):
             continue
         seen.add(key)
-        out.append("%s：%s 在转，但都是绕自己对称轴转的光滑回转体，动画里看不出它在动。"
-                   "回 model.py 给其中一个加上偏离轴线的特征：用 hole 打一个偏心孔、用 cut 开一条键槽，或者加一个偏心的手柄；改完重新 build_model" % (
-                       where, "、".join(g["parts"][:4])))
-    return out
+        warns.append("%s：%s 在转，但都是绕自己对称轴转的光滑回转体（光轴、滚筒、皮带轮本来就这样），动画里看不出它在动。"
+                     "想让人看出来，可以在轴端加一个偏心的手柄，或者给轮子打几个减重孔；不改也行" % (where, "、".join(g["parts"][:4])))
+    return probs, warns
 
 
 def mode_motion(job, a):
@@ -1648,14 +1703,34 @@ def mode_motion(job, a):
     movers = {nm for st_ in cfg.get("steps", []) for x in (st_.get("anim") or []) if isinstance(x, dict)
               for k in ("part", "crank", "rod", "slider", "coupler", "rocker") for nm in _names(x.get(k))}
     has_frame = any(nm not in movers and static[nm].obj.get("qb_kind") not in GEAR_KINDS for nm in names)   # 有不动的机架才查支撑
-    seen_rotor, gap_cache = set(), {}
+    params_hi = dict(params)                            # 滑条都拉到最大：转速表达式在默认值下是 0 的，用这一组再算一次
+    params_hi.update({p["id"]: float(p["max"]) for p in cfg.get("params", []) if isinstance(p, dict) and "id" in p and "max" in p})
+    seen_rotor, seen_hl, wobble_cache = set(), set(), {}
+
+    def check_visible(step, anims, where):
+        """每一步都要查（动画相同、highlight 不同的两步，各查各的）。"""
+        hk = json.dumps([[x for x in anims if x.get("type") in ("spin", "crank_slider", "four_bar")], step.get("highlight")],
+                        sort_keys=True, ensure_ascii=False)
+        if hk in seen_hl:
+            return
+        seen_hl.add(hk)
+        groups = spin_groups(anims, static, base, params, params_hi)
+        if groups:
+            p_, w_ = rotor_visibility(step, anims, groups, static, where, seen_rotor, wobble_cache)
+            problems.extend(p_)
+            warnings.extend(w_)
     for si, step in enumerate(cfg.get("steps", [])):
         anims = [x for x in step.get("anim", []) if isinstance(x, dict) and x.get("type") != "blink"]
         key = json.dumps(anims, sort_keys=True, ensure_ascii=False)
+        where = "第 %d 步「%s」" % (si + 1, step.get("title", ""))
+        if anims and key in seen:                       # 动画和前面某一步一样：碰撞不用再查，高亮的是不是看得出在转还得查
+            try:
+                check_visible(step, resolve_points(anims, centers), where)
+            except _Skip:
+                pass
         if not anims or key in seen:
             continue
         seen.add(key)
-        where = "第 %d 步「%s」" % (si + 1, step.get("title", ""))
         try:
             anims = resolve_points(anims, centers)
             links = [i for i, x in enumerate(anims) if x.get("type") in ("crank_slider", "four_bar")]
@@ -1756,7 +1831,14 @@ def mode_motion(job, a):
                 seen_joint.add(jk)
                 problems += joint_problems(cyc, static, base, where)
             if cyc:
-                problems += rotor_problems(step, cyc, static, base, params, where, has_frame, seen_rotor, gap_cache)
+                check_visible(step, anims, where)
+                groups = spin_groups(anims, static, base, params, params_hi)
+                if groups and has_frame:
+                    moving = params if speeds else params_hi
+                    poses = [pose_at(anims, t, base, moving) for t in (times[1], times[-1])]
+                    p_, w_ = rotor_support(groups, static, base, poses, where, seen_rotor)
+                    problems += p_
+                    warnings += w_
             # ---- 碰撞、贴合
             worst, cover, n0 = {}, {}, {}
             for t, par, label in samples:
